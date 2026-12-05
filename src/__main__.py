@@ -66,9 +66,23 @@ _RESEAM_FAMILY = {
         "signer": RVX_SIGNER,
         "bundle_url": "https://github.com/anddea/revanced-patches/releases/latest/download/rvx-patches.reseam",
         "names": {"youtube": "rvx-app-anddea", "youtube-music": "rvx-music-anddea"},
-        # The bundle's own defaults already set the package (anddea.youtube / anddea.youtube.music)
-        # and the app.revanced GmsCore vendor, so no option overrides are needed.
-        "options": {},
+        # GmsCore support is enabled_by_default (packages default to anddea.youtube /
+        # anddea.youtube.music, vendor app.revanced), so no GmsCore overrides are needed. These
+        # options reproduce the RVX branding the old .mpp build set (launcher name + Revancify Red
+        # icon + in-app settings label); the branding/settings patches are enabled_by_default, so
+        # the options just customise them.
+        "options": {
+            "youtube": [
+                "--option", "Custom branding for YouTube.customName=RVX App",
+                "--option", "Custom branding for YouTube.appIcon=revancify_red",
+                "--option", "Settings for YouTube.rvxSettingsLabel=RVX App",
+            ],
+            "youtube-music": [
+                "--option", "Custom branding for YouTube Music.customName=RVX Music",
+                "--option", "Custom branding for YouTube Music.appIcon=revancify_red",
+                "--option", "Settings for YouTube Music.rvxSettingsLabel=RVX App",
+            ],
+        },
     },
 }
 
@@ -218,6 +232,25 @@ def _reseam_download(source: str) -> "list[Path]":
     return [cli_path, bundle_path]
 
 
+def _apk_badging(apk: "Path") -> "tuple":
+    """(package, versionName) read with aapt2 dump badging, or (None, None) if unreadable."""
+    aapt2 = utils.find_aapt2()
+    if not aapt2:
+        logging.warning("aapt2 not found; cannot verify APK package/version")
+        return None, None
+    try:
+        out = subprocess.run(
+            [aapt2, "dump", "badging", str(apk)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except Exception as e:
+        logging.warning(f"aapt2 badging failed for {apk.name}: {e}")
+        return None, None
+    pkg = re.search(r"package: name='([^']+)'", out)
+    ver = re.search(r"versionName='([^']+)'", out)
+    return (pkg.group(1) if pkg else None, ver.group(1) if ver else None)
+
+
 def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]"):
     profile = _RESEAM_FAMILY[source]
     cli = _reseam_find_cli(download_files)
@@ -248,14 +281,25 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
                            f"(reseam CLI/bundle engine mismatch, or bundle list parse failed)")
     logging.info(f"🔖 reseam supports {package}: {versions}")
 
-    # Download the base APK at the newest supported version, falling back down the list.
+    # Download the base APK at the newest supported version, falling back down the list. Providers
+    # sometimes return a MISLABELED / different version; reseam then silently SKIPS version-gated
+    # patches (the GmsCore package rename, branding), producing an unusable stock-package APK. So
+    # verify the downloaded base really is one of the supported versions before patching.
     input_apk = None
     version = None
     for v in versions:
-        input_apk, got_ver, _ = downloader.download_best(app_name, "", "", arch, override_version=v)
-        if input_apk:
-            version = got_ver or v
-            break
+        cand, got_ver, _ = downloader.download_best(app_name, "", "", arch, override_version=v)
+        if not cand:
+            continue
+        _, actual = _apk_badging(cand)
+        if actual and actual not in versions:
+            logging.warning(f"reseam: {app_name} base reported {got_ver or v} but the APK is "
+                            f"{actual}, not a supported version {versions}; discarding, trying next")
+            cand.unlink(missing_ok=True)
+            continue
+        input_apk = cand
+        version = actual or got_ver or v
+        break
     if not input_apk or not version:
         raise RuntimeError(f"reseam: could not download a supported base APK for {app_name} "
                            f"(tried versions {versions} across all providers)")
@@ -296,6 +340,17 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
         "--key-pass", f"pass:{ks_info['keypass']}",
         str(output_apk),
     ], capture=True, stream=True)
+
+    # Safety net: the output MUST carry the GmsCore-renamed package, not the stock one. If it is
+    # still the stock package, GmsCore (and the other version-gated patches) did not apply, so the
+    # APK is unusable (it collides with the real app's signature on install). Refuse to publish it;
+    # the best-effort caller then skips and keeps the previous build.
+    out_pkg, _ = _apk_badging(output_apk)
+    if out_pkg and out_pkg == package:
+        raise RuntimeError(
+            f"reseam: output still has the stock package {out_pkg} for {app_name} — version-gated "
+            f"patches (GmsCore rename, branding) did not apply. Refusing to publish."
+        )
 
     logging.info(f"✅ Built {output_apk.name} (signed with RVX key)")
     return str(output_apk)

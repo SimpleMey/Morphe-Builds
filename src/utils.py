@@ -119,6 +119,29 @@ def find_apksigner() -> str | None:
     )
     return None
 
+def find_aapt2() -> str | None:
+    """Locate aapt2 the same way find_apksigner locates apksigner (PATH, then SDK build-tools)."""
+    on_path = shutil.which("aapt2")
+    if on_path:
+        return on_path
+
+    sdk_roots = [
+        "/usr/local/lib/android/sdk",  # GitHub Actions runner default
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+    ]
+    for root in sdk_roots:
+        if not root:
+            continue
+        build_tools_dir = Path(root) / "build-tools"
+        if not build_tools_dir.exists():
+            continue
+        for version_dir in sorted(build_tools_dir.iterdir(), reverse=True):
+            aapt2_path = version_dir / "aapt2"
+            if aapt2_path.exists() and aapt2_path.is_file():
+                return str(aapt2_path)
+    return None
+
 def run_process(
     command: List[str],
     cwd: Optional[Path] = None,
