@@ -7,6 +7,15 @@ from src import session
 
 base_url = "https://www.apkmirror.com"
 _blocked_by_cloudflare = False
+# User agent of the browser service (trawl) whose Cloudflare clearance cookies we reuse.
+# cf_clearance is bound to that user agent, so the final download.php request must send
+# the same one, or APKMirror answers 403 after every page step succeeded.
+_browser_ua = None
+
+
+def browser_user_agent():
+    """User agent to send with APKMirror downloads, when the browser service was used."""
+    return _browser_ua
 
 
 class ApkMirrorBlocked(RuntimeError):
@@ -31,7 +40,7 @@ def _app_slug_candidates(config: dict) -> list[str]:
 
 def _cf_get(url, **kwargs):
     """Fetch without trying to defeat Cloudflare on a GitHub-hosted runner."""
-    global _blocked_by_cloudflare
+    global _blocked_by_cloudflare, _browser_ua
     if _blocked_by_cloudflare:
         raise ApkMirrorBlocked("APKMirror blocked this runner earlier in the build")
 
@@ -50,6 +59,8 @@ def _cf_get(url, **kwargs):
                 if rendered:
                     for name, value in rendered.cookies.items():
                         session.cookies.set(name, value, domain=".apkmirror.com")
+                    if rendered.user_agent:
+                        _browser_ua = rendered.user_agent
                     logging.info("APKMirror page obtained through the CI browser service")
                     return rendered
             except Exception as exc:

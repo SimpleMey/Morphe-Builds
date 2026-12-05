@@ -15,29 +15,62 @@ from src import (
     apkcombo,
 )
 
+def _open_stream(url: str):
+    """GET `url` for streaming. APKMirror links reuse the browser service's Cloudflare cookies,
+    which are bound to that browser's user agent, so send the same user agent (and a matching
+    Firefox TLS fingerprint when it is a Firefox-based browser). Everything else keeps the
+    default Chrome impersonation."""
+    kwargs = {"stream": True, "timeout": 180}
+    ua = apkmirror.browser_user_agent() if "apkmirror.com" in url else None
+    if not ua:
+        return session.get(url, **kwargs)
+    kwargs["headers"] = {"User-Agent": ua, "Referer": apkmirror.base_url + "/"}
+    if "firefox" in ua.lower():
+        # Newest first; a target this curl_cffi build does not know raises immediately.
+        for target in ("firefox", "firefox135", "firefox133"):
+            try:
+                return session.get(url, impersonate=target, **kwargs)
+            except Exception as e:
+                logging.debug(f"APKMirror download with impersonate={target} failed: {e}")
+    return session.get(url, **kwargs)
+
+
 def download_resource(url: str, name: str = None) -> Path:
-    res = session.get(url, stream=True)
-    res.raise_for_status()
-    final_url = res.url
+    # Two attempts: a mirror's CDN sometimes stalls (curl "Operation too slow"), which used to
+    # drop the whole version, e.g. YT Music arm64 9.35.54 from Uptodown.
+    last_error = None
+    for attempt in range(2):
+        filepath = Path(name) if name else None
+        try:
+            res = _open_stream(url)
+            res.raise_for_status()
+            final_url = res.url
 
-    if not name:
-        name = utils.extract_filename(res, fallback_url=final_url)
+            if not name:
+                name = utils.extract_filename(res, fallback_url=final_url)
 
-    filepath = Path(name)
-    total_size = int(res.headers.get('content-length', 0))
-    downloaded_size = 0
+            filepath = Path(name)
+            total_size = int(res.headers.get('content-length', 0))
+            downloaded_size = 0
 
-    with filepath.open("wb") as file:
-        for chunk in res.iter_content(chunk_size=8192):
-            if chunk:
-                file.write(chunk)
-                downloaded_size += len(chunk)
+            with filepath.open("wb") as file:
+                for chunk in res.iter_content(chunk_size=8192):
+                    if chunk:
+                        file.write(chunk)
+                        downloaded_size += len(chunk)
 
-    logging.info(
-        f"URL: {final_url} [{downloaded_size}/{total_size}] -> \"{filepath}\" [1]"
-    )
-
-    return filepath
+            logging.info(
+                f"URL: {final_url} [{downloaded_size}/{total_size}] -> \"{filepath}\" [1]"
+            )
+            return filepath
+        except Exception as e:
+            last_error = e
+            if filepath and filepath.exists():
+                filepath.unlink(missing_ok=True)
+            if attempt == 0:
+                logging.warning(f"Download failed for {url} ({e}); retrying once...")
+                time.sleep(2)
+    raise last_error
 
 def download_required(source: str) -> tuple[list[Path], str]:
     source_path = Path("sources") / f"{source}.json"
