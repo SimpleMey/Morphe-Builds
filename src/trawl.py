@@ -21,6 +21,17 @@ class ScrapedResponse:
     def text(self) -> str:
         return self.content.decode("utf-8", errors="replace")
 
+    @property
+    def headers(self) -> dict:
+        # Trawl does not surface response headers; callers only ever .get() from this.
+        return {}
+
+    def raise_for_status(self) -> None:
+        """Mimic requests.Response.raise_for_status() so callers can treat a trawl-rendered
+        page like an ordinary response (apkmirror.py calls this on the download page)."""
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} error for url: {self.url}")
+
 
 def fetch(url: str, referer: str | None = None) -> ScrapedResponse | None:
     """Return browser-rendered HTML when the optional local service is enabled."""
