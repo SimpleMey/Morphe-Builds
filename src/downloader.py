@@ -9,6 +9,8 @@ from src import (
     uptodown,
     aptoide,
     apkmirror,
+    apkfab,
+    androidapksbox,
     github,
     apkcombo,
 )
@@ -281,7 +283,11 @@ def download_apkcombo(
 
 # Provider order, highest-priority first. Each is tried for the preferred version
 # before any lower version is attempted.
-_PROVIDER_ORDER = ["apkmirror", "aptoide", "github", "uptodown", "apkpure", "apkcombo"]
+# Exact-version mirrors (apkfab keeps a full version history; androidapksbox, uptodown, apkpure,
+# apkcombo) are tried BEFORE aptoide: aptoide serves the "nearest" version and reports it as the
+# requested one, which short-circuits the search with a wrong base APK. Keeping it last means it is
+# only a last resort. github is irrelevant for store apps, so it trails.
+_PROVIDER_ORDER = ["apkmirror", "apkfab", "androidapksbox", "uptodown", "apkpure", "apkcombo", "aptoide", "github"]
 
 
 def _first_app_config(app_name: str) -> dict | None:
