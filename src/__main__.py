@@ -32,9 +32,9 @@ def _should_retry_with_older_version(output: str | None) -> bool:
 # `.reseam` bundle, with its own command, trust model and (pk8/der) signing. Kept
 # fully self-contained so it never touches the morphe/revanced code path.
 
-# Official Reseam patches signer, read from their signed bundle and pinned here so we
-# only ever apply bundles actually signed by Reseam.
-RESEAM_SIGNER = "556c1b22f4e03398212ba10fe6a31db252df49f599b938d24a9f2b6baec41a1d"
+# Official bundle signers, pinned so we only ever apply bundles actually signed by the project.
+RESEAM_SIGNER = "556c1b22f4e03398212ba10fe6a31db252df49f599b938d24a9f2b6baec41a1d"  # reseam.app
+RVX_SIGNER = "db2e5a51daef4effaae1e8bf487aa7483e56f706f2428f123174f0dea663241e"    # anddea RVX
 
 # Stock package each app's bundle patches.
 _RESEAM_PACKAGE = {
@@ -42,20 +42,34 @@ _RESEAM_PACKAGE = {
     "youtube-music": "com.google.android.apps.youtube.music",
 }
 
-# Output filename stem per app (youtube -> yt-reseam-v<ver>.apk).
-_RESEAM_NAME = {
-    "youtube": "yt-reseam",
-    "youtube-music": "ytmusic-reseam",
-}
-
-# Patch options per app. GmsCore support is on in the recommended preset; it renames
-# the package (installs alongside the stock app) and signs in through the app.revanced
-# GmsCore the manager already ships.
-_RESEAM_OPTIONS = {
-    "youtube": [
-        "--option", "GmsCore support.gmsCoreVendorGroupId=app.revanced",
-        "--option", "GmsCore support.packageName=app.reseam.android.youtube",
-    ],
+# Reseam-family sources: a signed .reseam bundle applied by the reseam CLI. "reseam" is the
+# reseam.app project's own bundle (served from its registry). "revanced-anddea" (RVX) migrated
+# its Morphe patches to a reseam bundle (engine 1.x, the same line reseam's own engine moved to)
+# published directly on its GitHub release. Both re-sign the output with the RVX keystore so
+# existing users update in place.
+_RESEAM_FAMILY = {
+    "reseam": {
+        "signer": RESEAM_SIGNER,
+        # Bundle resolved from reseam's own registry (api.reseam.app); see _reseam_download.
+        "bundle_url": None,
+        "names": {"youtube": "yt-reseam", "youtube-music": "ytmusic-reseam"},
+        # GmsCore support renames the package (installs alongside the stock app) and signs in
+        # through the app.revanced GmsCore the manager already ships.
+        "options": {
+            "youtube": [
+                "--option", "GmsCore support.gmsCoreVendorGroupId=app.revanced",
+                "--option", "GmsCore support.packageName=app.reseam.android.youtube",
+            ],
+        },
+    },
+    "revanced-anddea": {
+        "signer": RVX_SIGNER,
+        "bundle_url": "https://github.com/anddea/revanced-patches/releases/latest/download/rvx-patches.reseam",
+        "names": {"youtube": "rvx-app-anddea", "youtube-music": "rvx-music-anddea"},
+        # The bundle's own defaults already set the package (anddea.youtube / anddea.youtube.music)
+        # and the app.revanced GmsCore vendor, so no option overrides are needed.
+        "options": {},
+    },
 }
 
 
@@ -158,15 +172,17 @@ def _reseam_prepare_p12() -> "dict":
     return {"ks": str(p12), "storepass": pwd, "alias": alias, "keypass": pwd}
 
 
-def _reseam_download() -> "list[Path]":
-    """Download the reseam CLI and the official signed patch bundle from reseam.app.
+def _reseam_download(source: str) -> "list[Path]":
+    """Download the reseam CLI plus the signed .reseam bundle for `source`.
 
-    Reseam emptied its Gitea release assets and moved distribution to its own CDN/API: the CLI
-    lives at cdn.reseam.app/engine/v<engine>/reseam-linux-x64 and the signed bundle is served from
-    api.reseam.app (indexed in patches.json). The CLI must match the engine version the current
-    bundle was built against, which reseam pins as the app.reseam.workspace plugin version in its
-    reseam/patches settings.gradle.kts. Returns [cli_path, bundle_path] for _build_reseam()."""
-    # Engine version the current patch bundle targets -> the matching CLI build to download.
+    The CLI (engine) comes from reseam.app for every reseam-family source: its version is pinned
+    as the app.reseam.workspace plugin version in reseam/patches settings.gradle.kts, and the
+    matching build is served from cdn.reseam.app. reseam's own bundle is resolved from its
+    registry (api.reseam.app/patches.json); a source with a fixed `bundle_url` (e.g. anddea RVX)
+    is a reseam bundle published directly as a GitHub release asset. reseam's engine is now on the
+    1.x line, the same line anddea's bundle (engine 1.2.x) targets, so one CLI applies both.
+    Returns [cli_path, bundle_path] for _build_reseam()."""
+    # Engine version -> matching reseam CLI build.
     settings_path = downloader.download_resource(
         "https://git.reseam.app/reseam/patches/raw/branch/main/settings.gradle.kts",
         "reseam-settings.gradle.kts",
@@ -177,27 +193,33 @@ def _reseam_download() -> "list[Path]":
     if not m:
         raise RuntimeError("reseam: could not read engine version from settings.gradle.kts")
     engine = m.group(1)
-
     cli_path = downloader.download_resource(
         f"https://cdn.reseam.app/engine/v{engine}/reseam-linux-x64", "reseam-linux-x64",
     )
 
-    # Latest official (stable) bundle from the patches registry (GET /patches.json).
-    index = utils.fetch_json("https://api.reseam.app/patches.json")
-    releases = index.get("releases") or []
-    rel = next((r for r in releases if not r.get("prerelease")), None) or (
-        releases[0] if releases else None
-    )
-    if not rel or not rel.get("download_url"):
-        raise RuntimeError("reseam: patches.json has no downloadable release")
-    bundle_path = downloader.download_resource(rel["download_url"], "reseam-patches.reseam")
-    logging.info(
-        f"reseam: engine v{engine}, patches {rel.get('version')} -> {bundle_path.name}"
-    )
+    bundle_url = _RESEAM_FAMILY[source].get("bundle_url")
+    if bundle_url:
+        # A reseam bundle published directly as a GitHub release asset (e.g. anddea RVX).
+        bundle_path = downloader.download_resource(bundle_url, f"{source}-patches.reseam")
+        logging.info(f"reseam: engine v{engine}, bundle {bundle_path.name} ({source})")
+    else:
+        # reseam's own registry: newest stable release in GET /patches.json.
+        index = utils.fetch_json("https://api.reseam.app/patches.json")
+        releases = index.get("releases") or []
+        rel = next((r for r in releases if not r.get("prerelease")), None) or (
+            releases[0] if releases else None
+        )
+        if not rel or not rel.get("download_url"):
+            raise RuntimeError("reseam: patches.json has no downloadable release")
+        bundle_path = downloader.download_resource(rel["download_url"], "reseam-patches.reseam")
+        logging.info(
+            f"reseam: engine v{engine}, patches {rel.get('version')} -> {bundle_path.name}"
+        )
     return [cli_path, bundle_path]
 
 
-def _build_reseam(app_name: str, arch: str, download_files: "list[Path]"):
+def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]"):
+    profile = _RESEAM_FAMILY[source]
     cli = _reseam_find_cli(download_files)
     bundle = utils.find_file(download_files, suffix=".reseam")
     if not cli or not bundle:
@@ -238,17 +260,20 @@ def _build_reseam(app_name: str, arch: str, download_files: "list[Path]"):
         raise RuntimeError(f"reseam: could not download a supported base APK for {app_name} "
                            f"(tried versions {versions} across all providers)")
 
-    stem = _RESEAM_NAME.get(app_name, f"{app_name}-reseam")
-    output_apk = Path(f"{stem}-v{version}.apk")
+    stem = profile["names"].get(app_name, f"{app_name}-{source}")
+    # RVX Music (and any per-arch base) needs the arch in the filename; universal builds omit it,
+    # matching the existing scheme (rvx-app-anddea-vX.apk, rvx-music-anddea-<arch>-vX.apk).
+    arch_suffix = "" if arch in ("", "universal") else f"-{arch}"
+    output_apk = Path(f"{stem}{arch_suffix}-v{version}.apk")
     output_apk.unlink(missing_ok=True)
 
     cmd = [
         str(cli), "patch", str(input_apk),
         "--bundle", str(bundle),
-        "--trust", RESEAM_SIGNER,
-        # New engine (0.39+) dropped "--preset recommended"; the default selection is the
+        "--trust", profile["signer"],
+        # The 1.x engine has no "--preset recommended"; the default selection is the
         # on-by-default patches, which is what "recommended" used to mean.
-        *_RESEAM_OPTIONS.get(app_name, []),
+        *profile["options"].get(app_name, []),
         "--output", str(output_apk),
     ]
     logging.info("🔧 Using Reseam patching system...")
@@ -278,21 +303,20 @@ def _build_reseam(app_name: str, arch: str, download_files: "list[Path]"):
 
 def run_build(app_name: str, source: str, arch: str = "universal") -> str:
     """Build APK for specific architecture"""
-    # Reseam is its own toolchain (native CLI + signed .reseam bundle) hosted on a volatile
-    # third-party Gitea (git.reseam.app). Upstream has repeatedly changed how it ships: recent
-    # releases carry no assets at all (the project moved to a Gradle-plugin / SDK model), which
-    # left the download empty and failed the entire workflow. Treat the whole reseam path as
-    # best-effort: on ANY failure, log and skip it (return None) so every other app still builds
-    # and the release still publishes. Restoring reseam needs a rewrite to its new Gradle flow.
-    if source == "reseam":
+    # Reseam-family sources apply a signed .reseam bundle with the reseam CLI (its own toolchain,
+    # hosted on reseam.app). This covers reseam's own patches and anddea RVX, which migrated to a
+    # reseam bundle. Upstream shifts formats often, so treat the whole path as best-effort: on ANY
+    # failure, log and skip it (return None) so every other app still builds and the release still
+    # publishes, and the carried-over build stays in place.
+    if source in _RESEAM_FAMILY:
         try:
-            reseam_files = _reseam_download()
+            reseam_files = _reseam_download(source)
             logging.info(f"📦 Downloaded {len(reseam_files)} files for {source}:")
             for file in reseam_files:
                 logging.info(f"  - {file.name} ({file.stat().st_size} bytes)")
-            return _build_reseam(app_name, arch, reseam_files)
+            return _build_reseam(app_name, source, arch, reseam_files)
         except Exception as e:
-            logging.warning(f"⚠️ Skipping reseam build for {app_name}: {e}")
+            logging.warning(f"⚠️ Skipping {source} build for {app_name}: {e}")
             return None
 
     download_files, name = downloader.download_required(source)
