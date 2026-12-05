@@ -251,6 +251,36 @@ def _apk_badging(apk: "Path") -> "tuple":
     return (pkg.group(1) if pkg else None, ver.group(1) if ver else None)
 
 
+def _reseam_single_apk(apk: "Path") -> "Path":
+    """Merge a split bundle (.xapk/.apkm/.apks, e.g. Uptodown's variant files) into one APK so
+    aapt2 can read its version and reseam can patch it. A plain .apk is returned unchanged."""
+    import zipfile
+    try:
+        if not zipfile.is_zipfile(apk):
+            return apk
+        with zipfile.ZipFile(apk, "r") as z:
+            is_bundle = any(n.endswith(".apk") for n in z.namelist())
+    except Exception as e:
+        logging.debug(f"Zip inspection failed for {apk}: {e}")
+        return apk
+    if not is_bundle:
+        if apk.suffix.lower() != ".apk":
+            target = apk.with_suffix(".apk")
+            target.unlink(missing_ok=True)
+            os.replace(apk, target)
+            return target
+        return apk
+    logging.info(f"reseam: {apk.name} is a split bundle, merging with APKEditor")
+    apk_editor = downloader.download_apkeditor()
+    merged = apk.with_name(f"{apk.stem}-merged.apk")
+    merged.unlink(missing_ok=True)
+    utils.run_process([
+        "java", "-jar", str(apk_editor), "m", "-f", "-i", str(apk), "-o", str(merged),
+    ], silent=True, check=True)
+    apk.unlink(missing_ok=True)
+    return merged
+
+
 def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]"):
     profile = _RESEAM_FAMILY[source]
     cli = _reseam_find_cli(download_files)
@@ -290,6 +320,12 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
     for v in versions:
         cand, got_ver, _ = downloader.download_best(app_name, "", "", arch, override_version=v)
         if not cand:
+            continue
+        try:
+            cand = _reseam_single_apk(cand)
+        except Exception as e:
+            logging.warning(f"reseam: could not merge {cand.name} into one APK ({e}); trying next")
+            cand.unlink(missing_ok=True)
             continue
         _, actual = _apk_badging(cand)
         if actual and actual not in versions:
