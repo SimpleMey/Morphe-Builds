@@ -281,7 +281,8 @@ def _reseam_single_apk(apk: "Path") -> "Path":
     return merged
 
 
-def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]"):
+def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]",
+                  pin_version: "str | None" = None):
     profile = _RESEAM_FAMILY[source]
     cli = _reseam_find_cli(download_files)
     bundle = utils.find_file(download_files, suffix=".reseam")
@@ -310,11 +311,17 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
         raise RuntimeError(f"reseam: bundle lists no supported versions for {package} "
                            f"(reseam CLI/bundle engine mismatch, or bundle list parse failed)")
     logging.info(f"🔖 reseam supports {package}: {versions}")
+    if pin_version:
+        if pin_version not in versions:
+            raise RuntimeError(f"reseam: pinned version {pin_version} is not supported {versions}")
+        versions = [pin_version]
 
     # Download the base APK at the newest supported version, falling back down the list. Providers
     # sometimes return a MISLABELED / different version; reseam then silently SKIPS version-gated
     # patches (the GmsCore package rename, branding), producing an unusable stock-package APK. So
-    # verify the downloaded base really is one of the supported versions before patching.
+    # verify the downloaded base really is the version asked for before patching. Accepting any
+    # other supported version here would let a mirror's "nearest" APK (aptoide) win over a newer
+    # supported version that another mirror has, e.g. 20.26.46 picked while 21.37.42 is available.
     input_apk = None
     version = None
     for v in versions:
@@ -328,9 +335,9 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
             cand.unlink(missing_ok=True)
             continue
         _, actual = _apk_badging(cand)
-        if actual and actual not in versions:
-            logging.warning(f"reseam: {app_name} base reported {got_ver or v} but the APK is "
-                            f"{actual}, not a supported version {versions}; discarding, trying next")
+        if actual and actual != v:
+            logging.warning(f"reseam: asked for {app_name} {v} but the APK is {actual}; "
+                            f"discarding, trying the next supported version")
             cand.unlink(missing_ok=True)
             continue
         input_apk = cand
@@ -392,8 +399,9 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
     return str(output_apk)
 
 
-def run_build(app_name: str, source: str, arch: str = "universal") -> str:
-    """Build APK for specific architecture"""
+def run_build(app_name: str, source: str, arch: str = "universal",
+              pin_version: "str | None" = None) -> str:
+    """Build APK for specific architecture (only at `pin_version` when given)."""
     # Reseam-family sources apply a signed .reseam bundle with the reseam CLI (its own toolchain,
     # hosted on reseam.app). This covers reseam's own patches and anddea RVX, which migrated to a
     # reseam bundle. Upstream shifts formats often, so treat the whole path as best-effort: on ANY
@@ -405,7 +413,7 @@ def run_build(app_name: str, source: str, arch: str = "universal") -> str:
             logging.info(f"📦 Downloaded {len(reseam_files)} files for {source}:")
             for file in reseam_files:
                 logging.info(f"  - {file.name} ({file.stat().st_size} bytes)")
-            return _build_reseam(app_name, source, arch, reseam_files)
+            return _build_reseam(app_name, source, arch, reseam_files, pin_version)
         except Exception as e:
             logging.warning(f"⚠️ Skipping {source} build for {app_name}: {e}")
             return None
@@ -487,7 +495,7 @@ def run_build(app_name: str, source: str, arch: str = "universal") -> str:
     # before downgrading. A mirror missing the newest version must not silently
     # drop the build to an older one (see downloader.download_best).
     input_apk, version, candidates = downloader.download_best(
-        app_name, str(cli), str(patches), arch
+        app_name, str(cli), str(patches), arch, override_version=pin_version
     )
 
     if input_apk is None or not version:
@@ -753,6 +761,42 @@ def run_build(app_name: str, source: str, arch: str = "universal") -> str:
     # If we got here, every candidate version failed.
     return None
 
+def _built_version(apk_path: str) -> "str | None":
+    """Version from a built APK filename (every naming scheme ends in -v<version>.apk).
+    Greedy prefix so the LAST "-v" wins: arch names contain "-v8a"/"-v7a"."""
+    m = re.search(r".*-v([^/\\]+)\.apk$", Path(apk_path).name)
+    return m.group(1) if m else None
+
+
+def _sync_arch_versions(app_name: str, source: str, built: dict) -> None:
+    """Keep every arch of one app at the same version.
+
+    Each arch picks its version on its own, so a mirror that has the newest version for one ABI
+    but not the other leaves them out of sync (e.g. YT Music arm64 9.30.53 vs armv7 9.35.54).
+    The lowest built version is the newest one every arch could get, so rebuild the newer arches
+    at it. If such a rebuild fails, the original build is kept rather than losing the arch.
+    """
+    versions = {arch: _built_version(path) for arch, path in built.items()}
+    known = [v for v in versions.values() if v]
+    if len(set(known)) <= 1:
+        return
+    target = min(known, key=utils.normalize_version)
+    logging.warning(f"🔁 {app_name}/{source} arches built at different versions {versions}; "
+                    f"aligning all to {target}")
+    for arch, v in versions.items():
+        if not v or v == target:
+            continue
+        old_path = built[arch]
+        new_path = run_build(app_name, source, arch, pin_version=target)
+        if new_path and _built_version(new_path) == target:
+            if Path(new_path).resolve() != Path(old_path).resolve():
+                Path(old_path).unlink(missing_ok=True)
+            built[arch] = new_path
+            print(f"✅ Rebuilt {arch} at {target}: {Path(new_path).name}")
+        else:
+            logging.warning(f"⚠️ Could not rebuild {app_name} {arch} at {target}; keeping {v}")
+
+
 def main():
     app_name = getenv("APP_NAME")
     source = getenv("SOURCE")
@@ -775,14 +819,16 @@ def main():
                 break
         
         # Build for each architecture
-        built_apks = []
+        built = {}
         for arch in arches:
             logging.info(f"🔨 Building {app_name} for {arch} architecture...")
             apk_path = run_build(app_name, source, arch)
             if apk_path:
-                built_apks.append(apk_path)
+                built[arch] = apk_path
                 print(f"✅ Built {arch} version: {Path(apk_path).name}")
-        
+        _sync_arch_versions(app_name, source, built)
+        built_apks = list(built.values())
+
         # Summary
         print(f"\n🎯 Built {len(built_apks)} APK(s) for {app_name}:")
         for apk in built_apks:

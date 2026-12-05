@@ -142,6 +142,31 @@ def find_aapt2() -> str | None:
                 return str(aapt2_path)
     return None
 
+def apk_badging(apk) -> tuple:
+    """(package, versionName) read with `aapt2 dump badging`, or (None, None) when the file is
+    not a readable single APK (a split bundle) or aapt2 is unavailable."""
+    aapt2 = find_aapt2()
+    if not aapt2:
+        return None, None
+    try:
+        out = subprocess.run(
+            [aapt2, "dump", "badging", str(apk)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except Exception:
+        return None, None
+    pkg = re.search(r"package: name='([^']+)'", out)
+    ver = re.search(r"versionName='([^']+)'", out)
+    return (pkg.group(1) if pkg else None, ver.group(1) if ver else None)
+
+def same_base_version(actual: str, expected: str) -> bool:
+    """True when two version strings agree on their leading numeric parts (major.minor.patch).
+    Lenient on purpose: store labels and versionName can differ in suffixes/build tags, but a
+    mirror that serves a different release (e.g. 20.26.46 for 21.40.166) differs right here."""
+    a, e = normalize_version(actual or ""), normalize_version(expected or "")
+    n = min(3, len(a), len(e))
+    return n > 0 and a[:n] == e[:n]
+
 def run_process(
     command: List[str],
     cwd: Optional[Path] = None,

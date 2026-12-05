@@ -290,6 +290,26 @@ def download_apkcombo(
 _PROVIDER_ORDER = ["apkmirror", "apkfab", "androidapksbox", "uptodown", "apkpure", "apkcombo", "aptoide", "github"]
 
 
+def _is_requested_version(apk: Path, expected: str, platform: str, app_name: str) -> bool:
+    """False (and the file is deleted) when the APK is a different release than requested.
+
+    Some mirrors (aptoide) answer with their nearest version but report it as the requested
+    one, so a build would carry the wrong version label, and version-gated patches may silently
+    not apply. Split bundles are not readable by aapt2 before merging, so they pass here.
+    """
+    _, actual = utils.apk_badging(apk)
+    if not actual or utils.same_base_version(actual, expected):
+        return True
+    logging.warning(
+        f"{platform} served {app_name} {actual} when asked for {expected}; discarding it"
+    )
+    try:
+        apk.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
 def _first_app_config(app_name: str) -> dict | None:
     """First available apps/<platform>/<app>.json config (for package + version)."""
     for platform in _PROVIDER_ORDER:
@@ -340,7 +360,7 @@ def download_best(
             input_apk, got_ver, _ = download_platform(
                 app_name, platform, cli, patches, arch, override_version=version
             )
-            if input_apk:
+            if input_apk and _is_requested_version(input_apk, got_ver or version, platform, app_name):
                 logging.info(f"✅ Got {app_name} {got_ver} from {platform}")
                 return input_apk, got_ver, versions
 
@@ -350,6 +370,8 @@ def download_best(
         input_apk, got_ver, cands = download_platform(
             app_name, platform, cli, patches, arch, override_version=override_version
         )
+        if input_apk and got_ver and not _is_requested_version(input_apk, got_ver, platform, app_name):
+            continue
         if input_apk:
             logging.info(f"✅ Got {app_name} {got_ver} from {platform} (fallback)")
             return input_apk, got_ver, (versions or cands)
