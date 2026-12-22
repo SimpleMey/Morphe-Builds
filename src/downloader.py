@@ -362,9 +362,12 @@ def download_best(
     patches: str,
     arch: str = None,
     override_version: str = None,
+    min_version: str = None,
 ) -> tuple[Path | None, str | None, list[str]]:
     """Download the APK for (app, patches), preferring the newest supported version
-    across ALL providers before downgrading.
+    across ALL providers before downgrading. Never returns a version older than
+    `min_version` (the version already published), so a bad mirror day skips the
+    build instead of replacing a newer published APK with an older one.
 
     This iterates versions as the OUTER loop and providers as the inner loop, so a
     mirror that is missing the preferred version cannot silently downgrade the
@@ -386,6 +389,18 @@ def download_best(
     else:
         versions = []
 
+    def _below_floor(v) -> bool:
+        return bool(min_version and v and
+                    utils.normalize_version(v) < utils.normalize_version(min_version))
+
+    if min_version and versions:
+        allowed = [v for v in versions if not _below_floor(v)]
+        if not allowed:
+            logging.warning(f"{app_name}: every supported version {versions} is older than the "
+                            f"published {min_version}; keeping the published build")
+            return None, None, versions
+        versions = allowed
+
     for version in versions:
         if not version:
             continue
@@ -404,6 +419,11 @@ def download_best(
             app_name, platform, cli, patches, arch, override_version=override_version
         )
         if input_apk and got_ver and not _is_requested_version(input_apk, got_ver, platform, app_name):
+            continue
+        if input_apk and _below_floor(got_ver):
+            logging.warning(f"{platform} only had {app_name} {got_ver}, older than the published "
+                            f"{min_version}; not using it")
+            input_apk.unlink(missing_ok=True)
             continue
         if input_apk:
             logging.info(f"✅ Got {app_name} {got_ver} from {platform} (fallback)")

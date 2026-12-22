@@ -98,6 +98,11 @@ def main() -> int:
     # only ever stored the (often empty) config 'version' field, so apps pinned
     # to "latest" never triggered a rebuild when a new APK version shipped.
     resolved_version = extract_version_from_filename(apk_name)
+    if not resolved_version:
+        # Every build output ends in -v<version>.apk. Anything else is a leftover input
+        # (a raw downloaded base APK); recording it would point the manifest at a stock app.
+        print(f"Skipping {apk_name!r}: not a build output (no -v<version> in the name)")
+        return 0
 
     REC_DIR.mkdir(parents=True, exist_ok=True)
     record = {

@@ -282,7 +282,7 @@ def _reseam_single_apk(apk: "Path") -> "Path":
 
 
 def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[Path]",
-                  pin_version: "str | None" = None):
+                  pin_version: "str | None" = None, min_version: "str | None" = None):
     profile = _RESEAM_FAMILY[source]
     cli = _reseam_find_cli(download_files)
     bundle = utils.find_file(download_files, suffix=".reseam")
@@ -315,6 +315,11 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
         if pin_version not in versions:
             raise RuntimeError(f"reseam: pinned version {pin_version} is not supported {versions}")
         versions = [pin_version]
+    if min_version:
+        versions = [v for v in versions if not _older_than(v, min_version)]
+        if not versions:
+            raise RuntimeError(f"reseam: the published {app_name} {min_version} is newer than every "
+                               f"version these patches support; keeping it")
 
     # Download the base APK at the newest supported version, falling back down the list. Providers
     # sometimes return a MISLABELED / different version; reseam then silently SKIPS version-gated
@@ -399,9 +404,49 @@ def _build_reseam(app_name: str, source: str, arch: str, download_files: "list[P
     return str(output_apk)
 
 
+def _older_than(version: str, floor: str) -> bool:
+    return utils.normalize_version(version or "") < utils.normalize_version(floor or "")
+
+
+_published_entries = None
+
+
+def _published_version(app_name: str, source: str, arch: str) -> "str | None":
+    """Version currently published for (app, source, arch), from the release's manifest.json.
+
+    This is the build's version floor: on a day a mirror cannot serve the newest supported
+    version, the build used to fall back to an older one and replace the newer published APK
+    (RVX App 21.45.90 -> 21.39.525, RVX Music 9.45.51 -> 9.40.51). Skipping keeps the newer
+    build and the next run tries again. No manifest (first build, local run) means no floor."""
+    global _published_entries
+    if _published_entries is None:
+        _published_entries = {}
+        repo = getenv("GITHUB_REPOSITORY")
+        if repo:
+            try:
+                from src import session
+                url = f"https://github.com/{repo}/releases/download/latest/manifest.json"
+                res = session.get(url, timeout=30)
+                if res.status_code == 200:
+                    _published_entries = (res.json() or {}).get("entries") or {}
+            except Exception as e:
+                logging.warning(f"Could not read the published manifest ({e}); no version floor")
+    entry = _published_entries.get(f"{app_name}|{source}|{arch}") or {}
+    return (entry.get("built_version") or "").strip() or None
+
+
 def run_build(app_name: str, source: str, arch: str = "universal",
               pin_version: "str | None" = None) -> str:
-    """Build APK for specific architecture (only at `pin_version` when given)."""
+    """Build APK for specific architecture (only at `pin_version` when given).
+
+    Never builds below the version already published for this app/source/arch."""
+    floor = _published_version(app_name, source, arch)
+    if floor:
+        logging.info(f"📌 Published {app_name} {arch}: {floor} (will not build an older version)")
+        if pin_version and _older_than(pin_version, floor):
+            logging.warning(f"⚠️ Not building {app_name} {arch} at {pin_version}: "
+                            f"{floor} is already published")
+            return None
     # Reseam-family sources apply a signed .reseam bundle with the reseam CLI (its own toolchain,
     # hosted on reseam.app). This covers reseam's own patches and anddea RVX, which migrated to a
     # reseam bundle. Upstream shifts formats often, so treat the whole path as best-effort: on ANY
@@ -413,7 +458,7 @@ def run_build(app_name: str, source: str, arch: str = "universal",
             logging.info(f"📦 Downloaded {len(reseam_files)} files for {source}:")
             for file in reseam_files:
                 logging.info(f"  - {file.name} ({file.stat().st_size} bytes)")
-            return _build_reseam(app_name, source, arch, reseam_files, pin_version)
+            return _build_reseam(app_name, source, arch, reseam_files, pin_version, floor)
         except Exception as e:
             logging.warning(f"⚠️ Skipping {source} build for {app_name}: {e}")
             return None
@@ -495,7 +540,7 @@ def run_build(app_name: str, source: str, arch: str = "universal",
     # before downgrading. A mirror missing the newest version must not silently
     # drop the build to an older one (see downloader.download_best).
     input_apk, version, candidates = downloader.download_best(
-        app_name, str(cli), str(patches), arch, override_version=pin_version
+        app_name, str(cli), str(patches), arch, override_version=pin_version, min_version=floor
     )
 
     if input_apk is None or not version:
@@ -508,7 +553,8 @@ def run_build(app_name: str, source: str, arch: str = "universal",
     # compatibility entry from breaking the whole build.
     versions_to_try: list[str] = [version]
     if candidates and version in candidates:
-        versions_to_try += [v for v in candidates if v != version]
+        versions_to_try += [v for v in candidates
+                            if v != version and not (floor and _older_than(v, floor))]
 
     # morphe-cli grammar: options (-O) are bound to the patch enabled right after them,
     # i.e. "-O key=value ... -e <PatchName>". So we collect each "+ PatchName" together
@@ -768,26 +814,47 @@ def _built_version(apk_path: str) -> "str | None":
     return m.group(1) if m else None
 
 
-def _sync_arch_versions(app_name: str, source: str, built: dict) -> None:
+def _safe_build(app_name: str, source: str, arch: str, pin_version: "str | None" = None):
+    """run_build, but one arch failing must not abort the others (an uncaught error used to
+    fail the whole job, so even the arches that did build were never uploaded)."""
+    try:
+        return run_build(app_name, source, arch, pin_version=pin_version)
+    except Exception as e:
+        logging.error(f"❌ {app_name} {arch} build failed: {e}")
+        return None
+
+
+def _sync_arch_versions(app_name: str, source: str, arches: list, built: dict) -> None:
     """Keep every arch of one app at the same version.
 
     Each arch picks its version on its own, so a mirror that has the newest version for one ABI
     but not the other leaves them out of sync (e.g. YT Music arm64 9.30.53 vs armv7 9.35.54).
-    The lowest built version is the newest one every arch could get, so rebuild the newer arches
-    at it. If such a rebuild fails, the original build is kept rather than losing the arch.
+    The lowest version is the newest one every arch could get, so the newer arches go back to it.
+    An arch that did not build this run counts at its published version. A newer build whose
+    arch already has the target published is dropped (the published APK stays); otherwise it is
+    rebuilt at the target, and if that fails the original build is kept.
     """
-    versions = {arch: _built_version(path) for arch, path in built.items()}
+    versions = {}
+    for arch in arches:
+        versions[arch] = (_built_version(built[arch]) if arch in built
+                          else _published_version(app_name, source, arch))
     known = [v for v in versions.values() if v]
     if len(set(known)) <= 1:
         return
     target = min(known, key=utils.normalize_version)
-    logging.warning(f"🔁 {app_name}/{source} arches built at different versions {versions}; "
+    logging.warning(f"🔁 {app_name}/{source} arches at different versions {versions}; "
                     f"aligning all to {target}")
     for arch, v in versions.items():
-        if not v or v == target:
+        if arch not in built or not v or v == target:
             continue
         old_path = built[arch]
-        new_path = run_build(app_name, source, arch, pin_version=target)
+        if _published_version(app_name, source, arch) == target:
+            Path(old_path).unlink(missing_ok=True)
+            del built[arch]
+            logging.warning(f"⚠️ Dropped {app_name} {arch} {v}: keeping the published {target} "
+                            f"until every arch can get {v}")
+            continue
+        new_path = _safe_build(app_name, source, arch, pin_version=target)
         if new_path and _built_version(new_path) == target:
             if Path(new_path).resolve() != Path(old_path).resolve():
                 Path(old_path).unlink(missing_ok=True)
@@ -795,6 +862,19 @@ def _sync_arch_versions(app_name: str, source: str, built: dict) -> None:
             print(f"✅ Rebuilt {arch} at {target}: {Path(new_path).name}")
         else:
             logging.warning(f"⚠️ Could not rebuild {app_name} {arch} at {target}; keeping {v}")
+
+
+def _remove_stray_apks(keep: list) -> None:
+    """Delete every *.apk in the working dir that is not a finished build.
+
+    The workflow uploads and records every *.apk here, so a downloaded base APK left behind by
+    a failed build (e.g. YouTube_v21.39.525_apkfab.com-merged.apk, youtube-music-9-45-51.apk)
+    was published to the release as if it were a patched app."""
+    keep_set = {Path(p).resolve() for p in keep}
+    for apk in Path(".").glob("*.apk"):
+        if apk.resolve() not in keep_set:
+            logging.info(f"🧹 Removing leftover {apk.name} (not a finished build)")
+            apk.unlink(missing_ok=True)
 
 
 def main():
@@ -822,12 +902,13 @@ def main():
         built = {}
         for arch in arches:
             logging.info(f"🔨 Building {app_name} for {arch} architecture...")
-            apk_path = run_build(app_name, source, arch)
+            apk_path = _safe_build(app_name, source, arch)
             if apk_path:
                 built[arch] = apk_path
                 print(f"✅ Built {arch} version: {Path(apk_path).name}")
-        _sync_arch_versions(app_name, source, built)
+        _sync_arch_versions(app_name, source, arches, built)
         built_apks = list(built.values())
+        _remove_stray_apks(built_apks)
 
         # Summary
         print(f"\n🎯 Built {len(built_apks)} APK(s) for {app_name}:")
@@ -837,7 +918,8 @@ def main():
     else:
         # Fallback to single universal build
         logging.warning("arch-config.json not found, building universal only")
-        apk_path = run_build(app_name, source, "universal")
+        apk_path = _safe_build(app_name, source, "universal")
+        _remove_stray_apks([apk_path] if apk_path else [])
         if apk_path:
             print(f"🎯 Final APK path: {apk_path}")
 

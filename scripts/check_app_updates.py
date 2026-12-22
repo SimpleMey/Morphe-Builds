@@ -562,6 +562,28 @@ def _download_release_asset_json(asset_url: str) -> Optional[dict]:
         return None
 
 
+def _pick_reseam_target(index: dict, package_name: str) -> str:
+    """Newest version a reseam bundle index (patches.json) supports for `package_name`.
+
+    anddea RVX publishes this format since its reseam migration:
+    releases[0] (newest) -> patches[] -> compatibility.packages[] = {package, versions}.
+    There is no experimental flag; the builder tries the newest listed version first, so
+    this is the version it should ship. Without this, a build that fell back to an older
+    version (mirror outage) was never retried until anddea's next release.
+    """
+    releases = index.get("releases") or []
+    newest = releases[0] if releases and isinstance(releases[0], dict) else {}
+    found: List[str] = []
+    for patch in newest.get("patches") or []:
+        if not isinstance(patch, dict):
+            continue
+        comp = patch.get("compatibility")
+        for pkg in (comp.get("packages") or []) if isinstance(comp, dict) else []:
+            if isinstance(pkg, dict) and pkg.get("package") == package_name:
+                found.extend(str(v) for v in (pkg.get("versions") or []) if v)
+    return (provider_utils.get_highest_version(found) or "") if found else ""
+
+
 def _pick_recommended_target(patches_json: dict, package_name: str) -> str:
     """Given a parsed patches-list.json and a package, return the highest
     non-experimental supported version (i.e. the one the builder ships).
@@ -576,6 +598,9 @@ def _pick_recommended_target(patches_json: dict, package_name: str) -> str:
     If no non-experimental target exists we fall back to the highest target of
     any kind (some packages only have experimental targets) and finally to ''.
     """
+    if isinstance(patches_json, dict) and isinstance(patches_json.get("releases"), list):
+        return _pick_reseam_target(patches_json, package_name)
+
     patches = patches_json.get("patches") if isinstance(patches_json, dict) else None
     if not isinstance(patches, list):
         return ""
