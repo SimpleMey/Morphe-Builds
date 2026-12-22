@@ -98,10 +98,12 @@ def main() -> int:
     tag = sys.argv[1]
     files = [Path(p) for p in sys.argv[2:]]
 
-    # Temporary assets left by a cancelled run.
+    # Temporary assets left by a cancelled run, and half-finished uploads ("starter" state:
+    # listed for signed-in callers but a 404 for downloads, and they block a re-upload of
+    # the same name). Only this job uploads to the release, so nothing is in flight here.
     for name, asset in release_assets(repo, tag).items():
-        if name.startswith(TMP_PREFIX):
-            print(f"  removing stale {name}")
+        if name.startswith(TMP_PREFIX) or asset.get("state") != "uploaded":
+            print(f"  removing stale {name} (state {asset.get('state')})")
             delete_asset(repo, asset["id"])
 
     apks = [f for f in files if f.suffix.lower() == ".apk"]

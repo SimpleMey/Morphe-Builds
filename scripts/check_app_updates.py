@@ -755,7 +755,11 @@ def fetch_existing_apk_names() -> List[str]:
                     "--paginate",
                     f"repos/{owner}/{name}/releases/{rel_id}/assets?per_page=100",
                     "--jq",
-                    ".[].name",
+                    # Only finished uploads. An upload that died mid-way leaves an
+                    # asset in "starter" state: listed for signed-in callers but a
+                    # 404 for everyone else, so treating it as present hid a missing
+                    # X APK from the planner.
+                    '.[] | select(.state == "uploaded") | .name',
                 ],
                 timeout=300,
             )
@@ -770,7 +774,7 @@ def fetch_existing_apk_names() -> List[str]:
         return [
             a.get("name", "")
             for a in json.loads(out).get("assets", [])
-            if a.get("name", "").endswith(".apk")
+            if a.get("name", "").endswith(".apk") and a.get("state", "uploaded") == "uploaded"
         ]
     except Exception:
         return []
@@ -881,6 +885,10 @@ def plan_incremental(full_matrix: List[dict], old_manifest: Optional[dict],
         # (populated post-build by record_build.py -> merge_manifest.py). Carry
         # it forward so we can compare it against the store's newest version.
         old_built_ver = (old or {}).get("built_version", "")
+        # The manifest's APK is gone (e.g. lost to a failed upload). Even when an older
+        # copy is recovered below, the entry must be rebuilt: carrying the recovered file
+        # forever would silently keep users on an older version.
+        manifest_apk_missing = bool(old and carried_apk and carried_apk not in existing_apk_set)
         if old:
             if not carried_apk or carried_apk not in existing_apk_set:
                 recovered = _recover_apk_from_release(app, arch, existing_apks)
@@ -957,6 +965,8 @@ def plan_incremental(full_matrix: List[dict], old_manifest: Optional[dict],
             old_apk = carried_apk
             if old_apk and old_apk not in existing_apk_set:
                 reasons.append("apk-missing-from-release")
+            elif manifest_apk_missing:
+                reasons.append(f"manifest-apk-missing (serving recovered {old_apk} meanwhile)")
             if not old_apk:
                 reasons.append("no-apk-recorded")
 
