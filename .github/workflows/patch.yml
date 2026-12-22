@@ -430,7 +430,8 @@ jobs:
             echo "⬆️ Uploading rebuilt assets in place and refreshing release metadata..."
 
             # Upload the new (versioned) APKs + manifest alongside the existing ones.
-            gh release upload latest "${ASSETS[@]}" --clobber
+            # Temp-name upload with retries, then swap; never deletes the published copy first.
+            python scripts/upload_assets.py latest "${ASSETS[@]}"
             gh release edit latest \
               --title "Morphe APKs - $(date -u +'%Y-%m-%d %H:%M') UTC" \
               --notes-file release_notes.md
@@ -517,7 +518,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f catalog.json ] && gh release view latest >/dev/null 2>&1; then
-            gh release upload latest catalog.json --clobber
+            python scripts/upload_assets.py latest catalog.json
             echo "✅ catalog.json published to the 'latest' release"
           else
             echo "📭 catalog.json missing or no 'latest' release; skipping catalog upload"

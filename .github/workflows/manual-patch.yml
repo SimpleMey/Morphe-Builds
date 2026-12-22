@@ -207,8 +207,8 @@ jobs:
             python scripts/cleanup_old_apks.py --release latest --keep-file keep_apks.txt || \
               echo "⚠️  cleanup_old_apks.py failed; continuing with clobber upload"
 
-            # --clobber overwrites the file if it exists, adds it if it doesn't
-            gh release upload latest *.apk --clobber
+            # Temp-name upload with retries, then swap (replaces a same-named file safely)
+            python scripts/upload_assets.py latest *.apk
 
             echo "📝 Updating release title and notes..."
             gh release edit latest \
